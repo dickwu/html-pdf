@@ -7,3 +7,5 @@
 /.omc/
 /tests/fixtures/merge/build/
 /tests/probes/out/
+
+.claude/
