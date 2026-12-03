@@ -11,7 +11,7 @@ name = "ironpress_php"
 crate-type = ["cdylib"]
 
 [dependencies]
-ext-php-rs = "=0.16.4"
+ext-php-rs = "=0.16.5"
 lopdf = "0.47"
 # Metrics of fonts added to PdfStamper (already in the tree through the engine).
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
