@@ -59,7 +59,7 @@ class HomebrewFormulaTest < Minitest::Test
 
   def test_formula_skips_php_versions_the_extension_does_not_support
     assert_includes formula, "MIN_SUPPORTED_PHP = Version.new(\"8.0\")"
-    assert_includes formula, "MAX_SUPPORTED_PHP = Version.new(\"8.5\")"
+    assert_includes formula, "MAX_SUPPORTED_PHP = Version.new(\"8.6\")"
     assert_includes formula, "def self.supported_php_formulae"
     assert_includes formula, "self.class.supported_php_formulae.each do |php|"
     assert_includes formula, "self.class.unsupported_php_formulae.each do |php|"
@@ -114,17 +114,17 @@ class HomebrewFormulaTest < Minitest::Test
 
   FakePhp = Struct.new(:full_name, :version)
 
-  def test_supported_selection_excludes_php_8_6_and_keeps_8_5_and_older
+  def test_supported_selection_excludes_php_8_7_and_keeps_8_6_and_older
     klass = load_formula_class
     fake = lambda do |name, version|
       FakePhp.new(name, klass::MIN_SUPPORTED_PHP.class.new(version))
     end
-    installed = [fake.call("php", "8.6.0"), fake.call("php@8.5", "8.5.13"),
+    installed = [fake.call("php", "8.7.0"), fake.call("php@8.6", "8.6.0"),
                  fake.call("php@8.3", "8.3.37"), fake.call("php@7.4", "7.4.33"),
                  fake.call("php@8.10", "8.10.1")]
     klass.define_singleton_method(:installed_homebrew_php_formulae) { installed }
 
-    assert_equal %w[php@8.5 php@8.3], klass.supported_php_formulae.map(&:full_name)
+    assert_equal %w[php@8.6 php@8.3], klass.supported_php_formulae.map(&:full_name)
     assert_equal %w[php php@7.4 php@8.10], klass.unsupported_php_formulae.map(&:full_name)
   end
 end

@@ -18,11 +18,11 @@ class HtmlPdf < Formula
   depends_on "rust" => :build
   depends_on "php"
 
-  # The extension is built with ext-php-rs, which supports PHP 8.0 through 8.5.
-  # A newer Homebrew PHP (for example 8.6) is skipped instead of failing the
+  # The extension is built with ext-php-rs, which supports PHP 8.0 through 8.6.
+  # A newer Homebrew PHP (for example 8.7) is skipped instead of failing the
   # whole install. Raise MAX_SUPPORTED_PHP when ext-php-rs gains support.
   MIN_SUPPORTED_PHP = Version.new("8.0").freeze
-  MAX_SUPPORTED_PHP = Version.new("8.5").freeze
+  MAX_SUPPORTED_PHP = Version.new("8.6").freeze
 
   def self.installed_homebrew_php_formulae
     php = Formula["php"]
