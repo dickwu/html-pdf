@@ -44,7 +44,7 @@ diff -u ironpress_php.stub.php /tmp/ironpress_php.stub.php
 
 ## Git workflow
 
-- Commit directly to `main`; there are no PRs. Releases are cut from `main`. `release/0.2.x` ended at v0.2.5: do not backport to it unless asked.
+- Commit directly to `main`; there are no PRs. Releases are cut from `main`, the only long-lived branch. The old 0.2.x line survives only as the `v0.2.5` tag: do not revive it unless asked.
 - Use Conventional Commits, except for engine updates: `Update ironpages to X.Y.Z`, plus `; bump A.B.C` when it ships in a release. Bodies say what changes for PHP callers and why, and name the downstream consumer or ticket if there is one.
 - Bump `version` in `Cargo.toml` only when asked, in the commit that ships the change. Refresh `Cargo.lock` with it, or every `--locked` step fails.
 - Create `vX.Y.Z` tags only when asked and never push them. A pushed tag runs `release.yml`, which publishes the GitHub release and overwrites `Formula/html-pdf.rb` in `dickwu/homebrew-tap`.
