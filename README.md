@@ -254,7 +254,9 @@ All errors extend `Ironpress\PdfMergeException` (itself an `\Exception`),
 and `getCode()` is one of its constants. A rejected input leaves the merger
 exactly as it was, so the remaining inputs can still be appended. Size and page
 limits throw `Ironpress\PdfLimitException`. The exception classes are thrown
-by the extension only; PHP code cannot `new` them.
+by the extension only; PHP code cannot `new` them. A PDF that was cut
+off, such as an incomplete upload, or that has lost pages is `CORRUPT`. A missing
+`%%EOF`, or data after it, is tolerated.
 
 PDFs that open without a password but carry owner restrictions (no printing,
 no copying) are rejected by default because the merged copy would not keep the

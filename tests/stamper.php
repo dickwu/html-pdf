@@ -48,6 +48,8 @@ require_true($stamper->pendingOps() === 0, 'reset clears the queue');
 require_true($stamper->toPdf() !== $filled, 'after reset the template renders without the overlay');
 
 require_throws(fn () => new Ironpress\PdfStamper('not a pdf'), 'cannot parse PDF', 'garbage input is rejected');
+$cut = substr($template, 0, (int) substr($template, strrpos($template, 'startxref') + 9));
+require_throws(fn () => new Ironpress\PdfStamper($cut), 'cannot parse PDF', 'a cut-off PDF is rejected');
 require_throws(fn () => $stamper->text(2, 1.0, 1.0, 'x'), 'out of range', 'page range is validated');
 require_throws(fn () => $stamper->text(0, 1.0, 1.0, 'x'), 'positive integer', 'page must be >= 1');
 require_throws(fn () => $stamper->text(1, 1.0, 1.0, "\u{1403}"), 'U+1403', 'non-WinAnsi text is rejected');

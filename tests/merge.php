@@ -70,6 +70,10 @@ $bad = [
     'truncated' => [substr($b, 0, intdiv(strlen($b), 2)), InvalidPdfException::class, PdfMergeException::CORRUPT],
     'header only' => ["%PDF-1.7\n", InvalidPdfException::class, PdfMergeException::CORRUPT],
 ];
+// Everything before the cross-reference data, as in a cut-off download.
+$cut = fn (string $pdf): string => substr($pdf, 0, (int) substr($pdf, strrpos($pdf, 'startxref') + 9));
+$bad['cut before xref'] = [$cut($b), InvalidPdfException::class, PdfMergeException::CORRUPT];
+$bad['started update'] = [$b . "\n99 0 obj\n<< /Type /Page", InvalidPdfException::class, PdfMergeException::CORRUPT];
 $encDir = __DIR__ . '/fixtures/merge';
 foreach (['enc-user-aes256.pdf' => PdfMergeException::PASSWORD_PROTECTED,
           'enc-owner-aes256.pdf' => PdfMergeException::OWNER_RESTRICTED] as $file => $code) {
@@ -79,6 +83,12 @@ foreach (['enc-user-aes256.pdf' => PdfMergeException::PASSWORD_PROTECTED,
         echo "skip $file (committed fixture missing; regenerate with tests/fixtures/merge/generate.py)\n";
     }
 }
+if (isset($bad['enc-user-aes256.pdf'])) {
+    // Cut earlier, the rebuilt document loses /Encrypt and would pass as plain.
+    $enc = $bad['enc-user-aes256.pdf'][0];
+    $bad['enc-user-aes256.pdf cut to 60%'] = [substr($enc, 0, intdiv(strlen($enc) * 3, 5)), InvalidPdfException::class, PdfMergeException::CORRUPT];
+    $bad['enc-user-aes256.pdf without %%EOF'] = [substr($enc, 0, strrpos($enc, '%%EOF')), EncryptedPdfException::class, PdfMergeException::PASSWORD_PROTECTED];
+}
 $m = new PdfMerger($a);
 $m->append($b);
 $before = $m->toPdf();
@@ -87,6 +97,8 @@ foreach ($bad as $name => [$pdf, $class, $code]) {
     expectThrow("construct $name", fn () => new PdfMerger($pdf), $class, $code);
 }
 check('state unchanged after rejected appends', $m->pageCount() === 1 + $bPages && $m->toPdf() === $before);
+
+check('append without %%EOF keeps every page', (new PdfMerger($a))->append(substr($b, 0, strrpos($b, '%%EOF'))) === $bPages);
 
 if (isset($bad['enc-owner-aes256.pdf'])) {
     $m->allowOwnerRestricted(true);

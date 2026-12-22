@@ -12,6 +12,7 @@
 //! An input is fully parsed and staged before the target is touched, so a
 //! rejected input leaves the merger exactly as it was.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -281,8 +282,9 @@ fn load(
         max_decompressed_size: Some(MAX_DECOMPRESSED_STREAM),
         ..LoadOptions::default()
     };
+    let input = end_at_startxref(bytes);
     // lopdf can panic on some malformed input; never let that reach PHP.
-    let loaded = std::panic::catch_unwind(|| Document::load_mem_with_options(bytes, options));
+    let loaded = std::panic::catch_unwind(|| Document::load_mem_with_options(&input, options));
     let doc = match loaded {
         Ok(Ok(doc)) => doc,
         Ok(Err(err)) => return Err(corrupt(what, &err.to_string())),
@@ -307,10 +309,60 @@ fn load(
             format!("{what} has no pages"),
         ));
     }
-    for (index, &page) in pages.iter().enumerate() {
-        check_page(&doc, page).map_err(|m| corrupt(what, &format!("page {}: {m}", index + 1)))?;
-    }
+    check_complete(bytes, &doc).map_err(|m| corrupt(what, &m))?;
     Ok(Source { doc, pages })
+}
+
+/// lopdf looks for the last `%%EOF`: without the final one, or with junk after
+/// it, an updated file opens as its previous revision. End the input right
+/// after the last `startxref` offset instead.
+pub fn end_at_startxref(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let Some(at) = bytes.windows(9).rposition(|w| w == b"startxref") else {
+        return Cow::Borrowed(bytes);
+    };
+    let after = &bytes[at + 9..];
+    let space = after.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let digits = after[space..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return Cow::Borrowed(bytes);
+    }
+    let end = at + 9 + space + digits;
+    Cow::Owned([&bytes[..end], b"\n%%EOF\n"].concat())
+}
+
+/// lopdf opens damaged files without an error, so look for what was lost.
+pub fn check_complete(bytes: &[u8], doc: &Document) -> Result<(), String> {
+    // In a complete file the last `startxref` comes after the last object. In
+    // a cut-off one, an incremental update included, objects follow it.
+    let end = bytes.windows(9).rposition(|w| w == b"startxref");
+    if end.is_none_or(|at| {
+        bytes[at..]
+            .windows(5)
+            .any(|w| w[0].is_ascii_digit() && &w[1..] == b" obj")
+    }) {
+        return Err("it is cut off".to_string());
+    }
+    // `get_pages` silently skips a kid that does not read as a page.
+    let pages = doc.get_pages();
+    let declared = pages_root(doc)
+        .ok()
+        .and_then(|id| doc.get_dictionary(id).ok())
+        .and_then(|root| root.get_deref(b"Count", doc).and_then(Object::as_i64).ok());
+    if let Some(count) = declared
+        && usize::try_from(count).is_ok_and(|count| count > pages.len())
+    {
+        return Err(format!(
+            "it has {} of the {count} pages it declares",
+            pages.len()
+        ));
+    }
+    for (index, &page) in pages.values().enumerate() {
+        check_page(doc, page).map_err(|m| format!("page {}: {m}", index + 1))?;
+    }
+    Ok(())
 }
 
 /// A page must be a dictionary whose content streams all exist.
@@ -327,6 +379,9 @@ fn check_page(doc: &Document, page: ObjectId) -> Result<(), String> {
             .map_err(|_| format!("content stream {} {} R is missing", id.0, id.1))?,
         other => other,
     };
+    if matches!(contents, Object::Null) {
+        return Ok(()); // The same as no `/Contents`.
+    }
     let streams: Vec<&Object> = match contents {
         Object::Array(items) => items.iter().collect(),
         other => vec![other],
@@ -565,6 +620,7 @@ fn remap_dict(dict: &mut Dictionary, map: &BTreeMap<ObjectId, ObjectId>) {
 mod tests {
     use super::*;
     use lopdf::content::{Content, Operation};
+    use lopdf::xref::XrefRecovery;
     use lopdf::{Stream, dictionary};
 
     /// A PDF whose `n` pages sit under an intermediate /Pages node that
@@ -667,17 +723,32 @@ mod tests {
         assert!(doc.extract_text(&[2]).unwrap().contains("Doc1 1"));
     }
 
+    /// Where the last `startxref` says the cross-reference data begins, and
+    /// the range of that number.
+    fn startxref(pdf: &[u8]) -> (usize, std::ops::Range<usize>) {
+        let keyword = pdf.windows(9).rposition(|w| w == b"startxref").unwrap();
+        let start = keyword + 10;
+        let len = pdf[start..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let number = std::str::from_utf8(&pdf[start..start + len]).unwrap();
+        (number.parse().unwrap(), start..start + len)
+    }
+
     #[test]
     fn bad_input_is_rejected_and_state_is_kept() {
         let base = inherited_pdf(1, [0, 0, 595, 842], 0, "Base");
         let mut merger = Merger::new(&base).unwrap();
         let before = merger.to_pdf().unwrap();
         let good = inherited_pdf(4, [0, 0, 595, 842], 0, "Good");
+        let cut = &good[..startxref(&good).0];
         let cases: Vec<(&[u8], InvalidKind)> = vec![
             (b"", InvalidKind::Empty),
             (b"GIF89a not a pdf", InvalidKind::NotPdf),
             (b"%PDF-1.7\n garbage only", InvalidKind::Corrupt),
             (&good[..good.len() / 3], InvalidKind::Corrupt),
+            (cut, InvalidKind::Corrupt),
         ];
         for (input, kind) in cases {
             match merger.append(input) {
@@ -687,6 +758,114 @@ mod tests {
             assert_eq!(merger.page_count(), 1);
             assert_eq!(merger.to_pdf().unwrap(), before);
         }
+    }
+
+    #[test]
+    fn slightly_wrong_startxref_is_accepted() {
+        let mut pdf = inherited_pdf(4, [0, 0, 595, 842], 0, "Off");
+        let (offset, digits) = startxref(&pdf);
+        pdf.splice(digits, (offset + 2).to_string().into_bytes());
+        assert_eq!(
+            Document::load_mem(&pdf).unwrap().xref_recovery,
+            Some(XrefRecovery::OffsetCorrected)
+        );
+        assert_eq!(Merger::new(&pdf).unwrap().page_count(), 4);
+    }
+
+    #[test]
+    fn complete_file_without_eof_or_startxref_offset_is_accepted() {
+        let good = inherited_pdf(4, [0, 0, 595, 842], 0, "Good");
+        let eof = good.windows(5).rposition(|w| w == b"%%EOF").unwrap();
+        let mut zero = good.clone();
+        zero.splice(startxref(&good).1, *b"0");
+        for pdf in [&good[..eof], &zero] {
+            assert_eq!(Merger::new(pdf).unwrap().page_count(), 4);
+        }
+    }
+
+    #[test]
+    fn lost_content_is_rejected() {
+        let good = inherited_pdf(4, [0, 0, 595, 842], 0, "Good");
+        let mut merger = Merger::new(&good).unwrap();
+
+        let mut update = good.clone();
+        update.extend_from_slice(b"\n99 0 obj\n<< /Type /Page");
+
+        let mut count = good.clone();
+        let spots: Vec<usize> = (0..count.len())
+            .filter(|&i| count[i..].starts_with(b"/Count 4"))
+            .collect();
+        for at in spots {
+            count[at + 7] = b'9';
+        }
+
+        let mut generation = good.clone();
+        generation.extend_from_slice(b"\n99 1 obj\n<< /Type /Page");
+
+        let mut doc = Document::load_mem(&good).unwrap();
+        let root = pages_root(&doc).unwrap();
+        let nine = doc.add_object(9);
+        doc.get_dictionary_mut(root).unwrap().set("Count", nine);
+        let mut indirect = Vec::new();
+        doc.save_to(&mut indirect).unwrap();
+
+        for (pdf, detail) in [
+            (generation, "it is cut off"),
+            (indirect, "it has 4 of the 9 pages it declares"),
+            (update, "it is cut off"),
+            (count, "it has 4 of the 9 pages it declares"),
+        ] {
+            match merger.append(&pdf) {
+                Err(MergeError::Invalid(InvalidKind::Corrupt, m)) => {
+                    assert!(m.contains(detail), "{m}");
+                }
+                other => panic!("expected {detail:?}, got {other:?}"),
+            }
+        }
+        assert_eq!(merger.page_count(), 4);
+    }
+
+    #[test]
+    fn update_is_kept_without_eof_or_with_trailing_junk() {
+        let base = inherited_pdf(1, [0, 0, 595, 842], 0, "A");
+        let prev = Document::load_mem(&base).unwrap();
+        let page = prev.get_pages()[&1];
+        let second = prev.get_dictionary(page).unwrap().clone();
+        let mid = second.get(b"Parent").unwrap().as_reference().unwrap();
+        let root = pages_root(&prev).unwrap();
+        let mut nodes = [mid, root].map(|id| (id, prev.get_dictionary(id).unwrap().clone()));
+        let mut update = lopdf::IncrementalDocument::create_from(base, prev);
+        let added = update.new_document.add_object(second);
+        nodes[0].1.set(
+            "Kids",
+            vec![Object::Reference(page), Object::Reference(added)],
+        );
+        for (id, mut node) in nodes {
+            node.set("Count", 2);
+            update.new_document.set_object(id, node);
+        }
+        let mut pdf = Vec::new();
+        update.save_to(&mut pdf).unwrap();
+
+        let eof = pdf.windows(5).rposition(|w| w == b"%%EOF").unwrap();
+        let junk = [pdf.as_slice(), &[b'x'; 2048]].concat();
+        for pdf in [&pdf[..], &pdf[..eof], &junk] {
+            assert_eq!(Merger::new(pdf).unwrap().page_count(), 2);
+            let stamper = crate::stamper::Stamper::load(pdf).unwrap();
+            assert_eq!(stamper.page_count(), 2);
+        }
+    }
+
+    #[test]
+    fn null_contents_is_a_blank_page() {
+        let mut doc = Document::load_mem(&inherited_pdf(1, [0, 0, 595, 842], 0, "A")).unwrap();
+        let page = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", Object::Null);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        assert_eq!(Merger::new(&pdf).unwrap().page_count(), 1);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use ttf_parser::{Face, Permissions, PlatformId};
 
 use crate::base14::{HELVETICA, HELVETICA_BOLD};
+use crate::merger::{check_complete, end_at_startxref};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Font {
@@ -321,7 +322,8 @@ impl Stamper {
         if bytes.is_empty() {
             return Err("PDF data must not be empty".to_string());
         }
-        let doc = Document::load_mem(bytes).map_err(|err| format!("cannot parse PDF: {err}"))?;
+        let doc = Document::load_mem(&end_at_startxref(bytes))
+            .map_err(|err| format!("cannot parse PDF: {err}"))?;
         if doc.is_encrypted() {
             return Err("encrypted PDFs are not supported".to_string());
         }
@@ -329,6 +331,7 @@ impl Stamper {
         if pages.is_empty() {
             return Err("PDF has no pages".to_string());
         }
+        check_complete(bytes, &doc).map_err(|err| format!("cannot parse PDF: {err}"))?;
         Ok(Self {
             doc,
             pages,
@@ -929,6 +932,44 @@ mod tests {
     fn rejects_garbage_and_empty_input() {
         assert!(Stamper::load(b"").is_err());
         assert!(Stamper::load(b"not a pdf at all").is_err());
+        let pdf = fixture();
+        let keyword = pdf.windows(9).rposition(|w| w == b"startxref").unwrap();
+        let number = std::str::from_utf8(&pdf[keyword + 9..]).unwrap();
+        let offset: usize = number.split_whitespace().next().unwrap().parse().unwrap();
+        let Err(err) = Stamper::load(&pdf[..offset]) else {
+            panic!("a cut-off PDF must be rejected");
+        };
+        assert!(err.contains("cannot parse PDF"), "{err}");
+    }
+
+    #[test]
+    fn rejects_lost_content_but_not_a_missing_eof() {
+        let html = "<p>Lorem ipsum dolor sit amet.</p>".repeat(120);
+        let pdf = ironpages::html_to_pdf(&html).expect("fixture PDF");
+        let eof = pdf.windows(5).rposition(|w| w == b"%%EOF").unwrap();
+        assert!(Stamper::load(&pdf[..eof]).is_ok());
+
+        let mut update = pdf.clone();
+        update.extend_from_slice(b"\n99 0 obj\n<< /Type /Page");
+
+        let page = Document::load_mem(&pdf).unwrap().get_pages()[&2];
+        let header = format!("\n{} 0 obj", page.0);
+        let at = pdf
+            .windows(header.len())
+            .position(|w| w == header.as_bytes())
+            .unwrap();
+        let mut lost = pdf.clone();
+        lost[at + 1..at + header.len()].fill(b'x');
+
+        for (bad, detail) in [(update, "it is cut off"), (lost, "page 2: ")] {
+            let Err(err) = Stamper::load(&bad) else {
+                panic!("expected {detail:?}");
+            };
+            assert!(
+                err.starts_with("cannot parse PDF: ") && err.contains(detail),
+                "{err}"
+            );
+        }
     }
 
     #[test]
