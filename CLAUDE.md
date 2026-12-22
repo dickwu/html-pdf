@@ -4,38 +4,47 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-One Rust crate (`ironpress-php`, edition 2024, MSRV 1.88) built with ext-php-rs into the PHP extension `ironpress_php`. It is a cdylib: there is no binary (`cargo run` is meaningless) and no composer package. PHP in this repo is only the smoke tests in `tests/*.php` and the generated IDE stub `ironpress_php.stub.php`. Never add browser, wkhtmltopdf, Chromium, Playwright or Puppeteer dependencies; remote URL loading stays behind the opt-in `remote` Cargo feature.
+One Rust crate that ext-php-rs builds into the PHP extension `ironpress_php`: a cdylib, with no binary to run and no composer package.
+
+- Layout, CSS and font rendering live in the `ironpages` crate (crates.io, source in `dickwu/ironpages`). Fix rendering bugs there, release it, then bump it here. This repo owns the PHP API (`src/lib.rs`) and the `lopdf`-based `PdfStamper` and `PdfMerger`.
+- The engine was renamed from `ironpress`; the PHP API was not, on purpose. Keep the `ironpress_php`, `ironpress_*` and `Ironpress\` names.
+- Never add browser, wkhtmltopdf, Chromium, Playwright or Puppeteer dependencies. Remote URL loading stays behind the opt-in `remote` Cargo feature.
 
 ## Verify before claiming anything works
 
-Run `/ci-local`. It mirrors `.github/workflows/ci.yml` and also runs `tests/stamper.php`, which CI does not. By hand:
+These are the steps of `.github/workflows/ci.yml`, stopping at the first failure. Before a push, run `cargo update` first and review the lock diff (see Dependencies), so that they test the `Cargo.lock` you push. On Linux the extension ends in `.so`, and the `cargo php` line needs a `CFLAGS=-O2` prefix.
 
 ```sh
-ruby tests/homebrew_formula_test.rb
-cargo fmt --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-cargo build --locked --release
-php -n -d extension=./target/release/libironpress_php.dylib tests/smoke.php    # .so on Linux
-php -n -d extension=./target/release/libironpress_php.dylib tests/options.php
-php -n -d extension=./target/release/libironpress_php.dylib tests/stamper.php
-cargo php stubs -o /tmp/ironpress_php.stub.php && diff -u ironpress_php.stub.php /tmp/ironpress_php.stub.php
+ruby tests/homebrew_formula_test.rb &&
+cargo fmt --check &&
+cargo clippy --locked --all-targets --all-features -- -D warnings &&
+cargo test --locked --all-targets --all-features &&
+cargo build --locked --release &&
+(for t in smoke options stamper merge fonts-viewer; do php -n -d extension=./target/release/libironpress_php.dylib tests/$t.php || exit 1; done) &&
+cargo php stubs -o /tmp/ironpress_php.stub.php &&
+diff -u ironpress_php.stub.php /tmp/ironpress_php.stub.php
 ```
 
-- `php -n` is required. The Homebrew-installed extension auto-loads from `conf.d`; without `-n` PHP reports "already loaded" and the tests silently run against the installed copy instead of your build.
-- Clippy is `pedantic` with `-D warnings`, so every warning fails CI. Backtick identifiers in doc comments (`clippy::doc_markdown`).
-- Doc comments on `#[php_function]` and `#[php_impl]` items become the stub docblocks. After touching any of them, run `cargo php stubs -o ironpress_php.stub.php` and commit the stub; CI diffs it, and a stale stub once kept CI red for seven weeks. `cargo-php` must be exactly 0.1.21 (macOS install command is in README).
-- Exception message text is contract: `tests/*.php` match substrings such as `Unknown page size`, `cannot parse PDF` and `does not fit`. Change a message and its test in the same commit.
-- The built extension loads only into the PHP whose `php-config` built it (API version and ZTS must match). Set `PHP_CONFIG` to target another PHP.
+- `php -n` is required. Without it PHP keeps the Homebrew copy that `conf.d` loads, warns "already loaded", and tests that copy instead of your build.
+- `Unable to find libclang` with `incompatible architecture` on Apple Silicon means rustup defaults to x86_64. Prefix cargo with `RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin`.
+- To build for another PHP, set both `PHP` and `PHP_CONFIG`, and run the tests with that same PHP. With `PHP_CONFIG` alone, ext-php-rs mixes two PHP versions and fails to compile.
+- Clippy is `pedantic` and CI fails on any warning. Backtick identifiers in doc comments (`clippy::doc_markdown`).
+- Doc comments on exported PHP items become the stub's docblocks. After changing one, run `cargo php stubs -o ironpress_php.stub.php` and commit the result.
+- Exception messages are contract: `tests/*.php` match substrings of them. Change a message and its test in the same commit.
+- A new PHP test must be added to both `ci.yml` and `release.yml`.
+- CI does not run `tests/merge-matrix.php` (setup in README). Run it after changing `src/merger.rs` or bumping `lopdf`; it must end with `ALL PASS`.
 
 ## Dependencies
 
-- `ironpress_core` is a git dependency on a fork branch; the exact commit lives only in `Cargo.lock`. Bump it with `/bump-engine` (`cargo update -p ironpress`) and cite the new short SHA in the commit subject.
-- Run `cargo update` before every push. CI builds with `--locked` and fails on a stale lock. `cargo update` also advances the ironpress pin to the branch head, so review the Cargo.lock diff and mention the SHA.
-- `ext-php-rs` is pinned with `=`. Bump it in its own commit and confirm `cargo php stubs` still reproduces the tracked stub.
+- `ironpages = "2.1"` floats: `cargo update` can bring in a newer 2.x that moves page breaks. Check the `Cargo.lock` diff and name the new engine version in the commit.
+- To try an unreleased engine, build without `--locked` and with `--config 'patch.crates-io.ironpages.path="../ironpages"'`, then restore `Cargo.lock`. Never commit a path dependency: CI and the Homebrew formula build from this repo alone.
+- `ext-php-rs` is pinned with `=`, and each release needs its matching `cargo-php`: 0.16.5 needs 0.2.3, the version that `ci.yml` and README install. Check `cargo php --version` before trusting the stub step. A mismatch can pass on macOS and fail only on Linux with `undefined symbol`, so check the Ubuntu job after pushing.
+- Bump `ext-php-rs` in its own commit, together with the `cargo-php` pins. If installing `cargo-php` on macOS fails on unresolved PHP symbols, add the `RUSTFLAGS` shown in `ci.yml`.
+- When a new ext-php-rs accepts a newer PHP, raise `MAX_SUPPORTED_PHP` in `scripts/generate-homebrew-formula.sh`, its Ruby test and README.
 
 ## Git workflow
 
-- Commit directly to `main`; there are no PRs. Conventional Commits: `feat:`, `fix(homebrew):`, `chore(deps):`, `chore:`, `test:`, `docs:`. Bodies say why and cite ironpress short SHAs and downstream consumers (GFIT, gwd tickets) when relevant.
-- `release/0.2.x` is the production line (engine fork `main@3b49c6a`). Fixes move between it and `main` with `git cherry-pick -x` (`/backport`). Its engine pin differs, so rebuild and rerun the PHP tests there after picking.
-- The version lives only in `Cargo.toml`. Bump it and create the `vX.Y.Z` tag only when asked (`/bump-release`), subject `chore: bump X.Y.Z — <reason> (<ironpress sha>)`; feature releases fold the bump into the `feat:` commit. Never push tags: pushing `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes the GitHub release and overwrites `Formula/html-pdf.rb` in `dickwu/homebrew-tap`.
+- Commit directly to `main`; there are no PRs. Releases are cut from `main`. `release/0.2.x` ended at v0.2.5: do not backport to it unless asked.
+- Use Conventional Commits, except for engine updates: `Update ironpages to X.Y.Z`, plus `; bump A.B.C` when it ships in a release. Bodies say what changes for PHP callers and why, and name the downstream consumer or ticket if there is one.
+- Bump `version` in `Cargo.toml` only when asked, in the commit that ships the change. Refresh `Cargo.lock` with it, or every `--locked` step fails.
+- Create `vX.Y.Z` tags only when asked and never push them. A pushed tag runs `release.yml`, which publishes the GitHub release and overwrites `Formula/html-pdf.rb` in `dickwu/homebrew-tap`.
